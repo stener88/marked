@@ -1579,6 +1579,8 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
       const lLength = [...match[0]].length - 1;
       let innerOpenLength = 0;
       let pendingInner = 0;
+      let lastLeftLength = 0;
+      let nestedMidLength = 0;
       let rDelim, rLength, delimTotal = lLength, midDelimTotal = 0, midOpenTotal = 0, midOpenLength = 0, otherDelimIndex = 0;
       const otherDelim = delimChar === '*' ? '_' : '*';
 
@@ -1592,22 +1594,31 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
       if (lastPossibleEmStrongCloserIndex < emStrongCloserWindowStart) return;
       // Clip maskedSrc to same section of string as src (move to lexer?)
       maskedSrc = maskedSrc.slice(-1 * src.length + lLength);
-      let lastPossibleEmStrongCloserIndexInWindow = lastPossibleEmStrongCloserIndex - emStrongCloserWindowStart;
+      const lastCloser = lastPossibleEmStrongCloserIndex - emStrongCloserWindowStart;
+      let closerLimit = lastCloser;
       endReg.lastIndex = 0;
 
       while ((match = endReg.exec(maskedSrc)) !== null) {
-        if (match.index > lastPossibleEmStrongCloserIndexInWindow) break;
+        if (match.index > closerLimit) break;
         rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
 
         if (!rDelim) continue; // skip single * in __abc*abc__
 
         rLength = [...rDelim].length;
 
+        // Only consecutive runs can form this pair. An intervening opener
+        // would have priority over the middle run.
+        const precedingLeft = lastLeftLength;
+        const closesNestedMid = nestedMidLength === rLength;
+        lastLeftLength = 0;
+        nestedMidLength = 0;
+
         // Track the length of the direct inner opener separately from the
         // total across nested runs. Rules 9-10 compare individual runs.
         const innerLength = delimTotal - lLength - pendingInner;
         if (match[3] || match[4]) { // found another Left Delim
           if (!innerLength) innerOpenLength = rLength;
+          lastLeftLength = rLength;
           delimTotal += rLength;
           continue;
         }
@@ -1618,7 +1629,7 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
           // Keep the existing pairing when another ambiguous run can open
           // a later span (`*a **b**c**d *e***`). Otherwise count the pending
           // delimiters as inner closers and remove them from the openers.
-          if (openerCanClose || !canOpen || endReg.lastIndex > lastPossibleEmStrongCloserIndexInWindow) {
+          if (openerCanClose || !canOpen || endReg.lastIndex > closerLimit) {
             delimTotal -= pendingInner;
             midDelimTotal = 0;
             midOpenTotal = 0;
@@ -1657,6 +1668,12 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
             } else {
               midDelimTotal += rLength;
               if (!this.options.pedantic && canOpen) {
+                // In `*a *b *c**d**` the first `**` cannot close even the
+                // nearest `*`. Compare against that run, not the total.
+                if (!midOpenTotal && !pendingInner && precedingLeft && precedingLeft <= rLength
+                  && !((precedingLeft + rLength) % 3)) {
+                  nestedMidLength = rLength;
+                }
                 midOpenTotal += rLength;
                 midOpenLength = rLength;
               }
@@ -1668,11 +1685,11 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
         // In `*a**b** c*` the second `**` closes only the inner span. Try
         // just the next run for the outer span so unmatched openers don't
         // repeatedly scan the rest of the paragraph.
-        if (closesMid && delimTotal <= rLength) {
-          if (rLength !== midOpenTotal || endReg.lastIndex > lastPossibleEmStrongCloserIndexInWindow) break;
+        if (closesMid && (delimTotal <= rLength || closesNestedMid)) {
+          if (rLength !== midOpenTotal || endReg.lastIndex > closerLimit) break;
           midOpenTotal = 0;
           midDelimTotal -= rLength;
-          lastPossibleEmStrongCloserIndexInWindow = maskedSrc.indexOf(delimChar, endReg.lastIndex);
+          closerLimit = maskedSrc.indexOf(delimChar, endReg.lastIndex);
           continue;
         }
 
@@ -1680,7 +1697,14 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
         // Closing part of this run also closes the openers inside it
         if (closesRun) midOpenTotal = 0;
 
-        if (delimTotal > 0) continue; // Haven't found enough closing delimiters
+        if (delimTotal > 0) {
+          // Extend the limited search one run at a time only while closing
+          // earlier openers, as in `*a *b**c** d* e*`.
+          if (closerLimit < lastCloser) {
+            closerLimit = maskedSrc.indexOf(delimChar, endReg.lastIndex);
+          }
+          continue;
+        }
 
         // Remove extra characters. *a*** -> *a*
         rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
