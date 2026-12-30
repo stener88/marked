@@ -1577,6 +1577,8 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
     if (!nextChar || !prevChar || prevPunct) {
       // unicode Regex counts emoji as 1 char; spread into array for proper count (used multiple times below)
       const lLength = [...match[0]].length - 1;
+      let innerOpenLength = 0;
+      let pendingInner = 0;
       let rDelim, rLength, delimTotal = lLength, midDelimTotal = 0, midOpenTotal = 0, midOpenLength = 0, otherDelimIndex = 0;
       const otherDelim = delimChar === '*' ? '_' : '*';
 
@@ -1601,9 +1603,29 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
 
         rLength = [...rDelim].length;
 
-        // A closer used up by spans opened inside this run does not pair with
-        // the run, so rules 9-10 do not apply to it (`a**b *c* d**`).
-        const closesRun = rLength > delimTotal - lLength;
+        // Track the length of the direct inner opener separately from the
+        // total across nested runs. Rules 9-10 compare individual runs.
+        const innerLength = delimTotal - lLength - pendingInner;
+        if (match[3] || match[4]) { // found another Left Delim
+          if (!innerLength) innerOpenLength = rLength;
+          delimTotal += rLength;
+          continue;
+        }
+
+        const canOpen = match[5] || match[6];
+        const closesRun = rLength > innerLength;
+        if (pendingInner && closesRun) {
+          // Keep the existing pairing when another ambiguous run can open
+          // a later span (`*a **b**c**d *e***`). Otherwise count the pending
+          // delimiters as inner closers and remove them from the openers.
+          if (openerCanClose || !canOpen || endReg.lastIndex > lastPossibleEmStrongCloserIndexInWindow) {
+            delimTotal -= pendingInner;
+            midDelimTotal = 0;
+            midOpenTotal = 0;
+          }
+          pendingInner = 0;
+        }
+
         // A delimiter that rules 9-10 kept from closing this run opened its
         // own span, and a later closer pairs with it first: `*a**b**` must be
         // `*a<strong>b</strong>`, not `<em>a**b*</em>` (rule 11: emphasis
@@ -1616,12 +1638,14 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
           closesMid = otherDelimIndex >= match.index;
         }
 
-        if (match[3] || match[4]) { // found another Left Delim
-          delimTotal += rLength;
-          continue;
-        } else if (match[5] || match[6] || (openerCanClose && closesRun)) { // either Left or Right Delim
+        if (canOpen || (openerCanClose && closesRun)) {
           if (runLength % 3 && !((runLength + rLength) % 3)) { // CommonMark Emphasis Rules 9-10
-            if (midRun && (match[5] || match[6])) {
+            // In `*a **b**c*` the second `**` can close the inner span
+            // even though it cannot pair with the outer `*`.
+            if (!closesRun && !this.options.pedantic && (!midOpenTotal || pendingInner)
+              && innerLength === innerOpenLength && (innerOpenLength + rLength) % 3) {
+              pendingInner += rLength;
+            } else if (midRun && canOpen) {
               // A delimiter that can also open and cannot close this run
               // opens its own span; a later closer pairs with it, not with a
               // mid-run opener (`**a*a*` must be `**a<em>a</em>`).
@@ -1632,7 +1656,7 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
               midOpenTotal -= rLength;
             } else {
               midDelimTotal += rLength;
-              if (!this.options.pedantic && (match[5] || match[6])) {
+              if (!this.options.pedantic && canOpen) {
                 midOpenTotal += rLength;
                 midOpenLength = rLength;
               }
